@@ -17,44 +17,51 @@
 python3 scripts/oauth_flow.py discover
 ```
 
-2. 设置最少环境变量
+2. 如有需要，覆盖回调地址
+
+默认回调地址是：
 
 ```bash
-export DIDA365_CLIENT_ID='你的_client_id'
-export DIDA365_REDIRECT_URI='http://127.0.0.1:8789/callback'
+http://127.0.0.1:8789/callback
 ```
 
-如果你拿到的是机密客户端，再额外设置：
+如果你的运行时有自己的回调入口，再设置：
 
 ```bash
-export DIDA365_CLIENT_SECRET='你的_client_secret'
+export DIDA365_REDIRECT_URI='https://your-runtime.example.com/oauth/callback'
 ```
 
-3. 生成授权链接
+3. 动态注册客户端
+
+```bash
+python3 scripts/oauth_flow.py register-client
+```
+
+4. 生成授权链接
 
 ```bash
 python3 scripts/oauth_flow.py auth-url
 ```
 
-4. 浏览器完成授权后，粘贴完整回调 URL
+5. 浏览器完成授权后，粘贴完整回调 URL
 
 ```bash
 python3 scripts/oauth_flow.py exchange --callback-url 'http://127.0.0.1:8789/callback?code=xxx&state=yyy'
 ```
 
-5. 检查 token 状态
+6. 检查 token 状态
 
 ```bash
 python3 scripts/oauth_flow.py status
 ```
 
-6. 列出 MCP 工具
+7. 列出 MCP 工具
 
 ```bash
 python3 scripts/mcp_client.py tools
 ```
 
-7. 调一个只读工具做验证
+8. 调一个只读工具做验证
 
 ```bash
 python3 scripts/mcp_client.py call get_user_preference '{}'
@@ -79,4 +86,4 @@ python3 scripts/mcp_client.py call get_user_preference '{}'
 
 - 这个 skill 不自动接收浏览器回调，需要用户把回调 URL 或 code 粘贴回来。
 - 脚本不会自动在 OpenClaw 平台内部注册远程 MCP 服务。
-- 如果滴答后端调整 OAuth 客户端注册规则，你仍然需要一个可用的 `client_id`。
+- 这个 skill 默认会自动尝试动态客户端注册；如果滴答后端未来收紧注册规则，才需要改成复用现成客户端。

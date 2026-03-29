@@ -2,12 +2,13 @@
 """
 滴答清单 MCP OAuth 辅助脚本。
 
-用途：
-1. 发现 OAuth 元数据
-2. 生成授权链接（含 PKCE）
-3. 用授权码或回调 URL 换取 token
-4. 刷新 token
-5. 输出当前本地缓存状态
+默认流程：
+1. 发现受保护资源和授权服务器元数据
+2. 动态客户端注册，获取 client_id
+3. 生成带 PKCE 的授权链接
+4. 用授权码或回调 URL 换取 token
+5. 刷新 token
+6. 同步本地缓存，并尽量回写 OpenClaw 配置
 """
 
 from __future__ import annotations
@@ -18,17 +19,27 @@ import hashlib
 import json
 import os
 import secrets
-import sys
+import subprocess
+import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+import warnings
 from pathlib import Path
 from typing import Any
 
+warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL 1.1.1+")
+
+try:
+    import requests
+except Exception:
+    requests = None
+
 MCP_ENDPOINT = "https://mcp.dida365.com"
 STATE_FILE = Path.home() / ".openclaw" / "dida365-openclaw-bridge-auth.json"
+OPENCLAW_CONFIG_FILE = Path.home() / ".openclaw" / "openclaw.json"
 DEFAULT_SCOPE = "tasks:read tasks:write"
+DEFAULT_REDIRECT_URI = "http://127.0.0.1:8789/callback"
+SKILL_ENTRY_NAME = "dida365-openclaw-bridge"
 
 
 def load_state() -> dict[str, Any]:
@@ -48,6 +59,15 @@ def save_state(data: dict[str, Any]) -> None:
     )
 
 
+def parse_json_or_text(text: str) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
 def json_request(
     url: str,
     *,
@@ -57,34 +77,102 @@ def json_request(
     form_body: dict[str, Any] | None = None,
     timeout: int = 30,
 ) -> tuple[int, dict[str, str], Any]:
-    payload = None
     req_headers = dict(headers or {})
-    if json_body is not None:
-        payload = json.dumps(json_body).encode("utf-8")
-        req_headers.setdefault("Content-Type", "application/json")
-    elif form_body is not None:
-        payload = urllib.parse.urlencode(form_body).encode("utf-8")
-        req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
-
-    req = urllib.request.Request(url, data=payload, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            parsed = parse_json_or_text(body)
-            return resp.status, dict(resp.headers.items()), parsed
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8")
-        parsed = parse_json_or_text(body)
-        return exc.code, dict(exc.headers.items()), parsed
+        if requests is None:
+            raise RuntimeError("requests unavailable")
+        response = requests.request(
+            method=method,
+            url=url,
+            headers=req_headers,
+            json=json_body,
+            data=form_body,
+            timeout=timeout,
+        )
+        return response.status_code, dict(response.headers), parse_json_or_text(response.text)
+    except Exception as exc:
+        status, headers_map, body = curl_json_request(
+            url,
+            method=method,
+            headers=req_headers,
+            json_body=json_body,
+            form_body=form_body,
+            timeout=timeout,
+        )
+        if status != 0:
+            return status, headers_map, body
+        return 0, {}, {"error": "request_failed", "message": str(exc), "url": url}
 
 
-def parse_json_or_text(text: str) -> Any:
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return text
+def curl_json_request(
+    url: str,
+    *,
+    method: str,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None,
+    form_body: dict[str, Any] | None,
+    timeout: int,
+) -> tuple[int, dict[str, str], Any]:
+    with tempfile.NamedTemporaryFile() as body_file:
+        cmd = [
+            "curl",
+            "-sS",
+            "-D",
+            "-",
+            "-o",
+            body_file.name,
+            "-X",
+            method,
+            "--max-time",
+            str(timeout),
+        ]
+        for key, value in headers.items():
+            cmd.extend(["-H", f"{key}: {value}"])
+        if json_body is not None:
+            cmd.extend(["-H", "Content-Type: application/json", "--data", json.dumps(json_body)])
+        elif form_body is not None:
+            cmd.extend(
+                [
+                    "-H",
+                    "Content-Type: application/x-www-form-urlencoded",
+                    "--data",
+                    urllib.parse.urlencode(form_body),
+                ]
+            )
+        cmd.append(url)
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        except Exception as exc:
+            return 0, {}, {"error": "curl_failed", "message": str(exc), "url": url}
+
+        header_text = proc.stdout
+        body_text = Path(body_file.name).read_text(encoding="utf-8")
+        status, header_map = parse_curl_headers(header_text)
+        if proc.returncode != 0 and status == 0:
+            return 0, {}, {"error": "curl_failed", "message": proc.stderr.strip(), "url": url}
+        return status, header_map, parse_json_or_text(body_text)
+
+
+def parse_curl_headers(header_text: str) -> tuple[int, dict[str, str]]:
+    blocks = [block for block in header_text.split("\r\n\r\n") if block.strip()]
+    status = 0
+    headers_map: dict[str, str] = {}
+    for block in blocks:
+        lines = [line for line in block.splitlines() if line.strip()]
+        if not lines or not lines[0].startswith("HTTP/"):
+            continue
+        try:
+            status = int(lines[0].split()[1])
+        except Exception:
+            status = 0
+        headers_map = {}
+        for line in lines[1:]:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            headers_map[key.strip()] = value.strip()
+    return status, headers_map
 
 
 def b64url(data: bytes) -> str:
@@ -95,6 +183,45 @@ def pkce_pair() -> tuple[str, str]:
     verifier = b64url(secrets.token_bytes(32))
     challenge = b64url(hashlib.sha256(verifier.encode("utf-8")).digest())
     return verifier, challenge
+
+
+def env_or_state(name: str, state: dict[str, Any], default: str = "") -> str:
+    value = os.environ.get(name)
+    if value:
+        return value
+    config = state.get("config", {})
+    if isinstance(config, dict):
+        cached = config.get(name)
+        if cached:
+            return str(cached)
+    return default
+
+
+def current_redirect_uri(state: dict[str, Any]) -> str:
+    return env_or_state("DIDA365_REDIRECT_URI", state, DEFAULT_REDIRECT_URI)
+
+
+def current_scope(state: dict[str, Any]) -> str:
+    return env_or_state("DIDA365_SCOPES", state, DEFAULT_SCOPE)
+
+
+def current_client_id(state: dict[str, Any]) -> str:
+    manual = env_or_state("DIDA365_CLIENT_ID", state)
+    if manual:
+        return manual
+    client_info = state.get("client_info", {})
+    if isinstance(client_info, dict):
+        client_id = client_info.get("client_id")
+        if client_id:
+            return str(client_id)
+    return ""
+
+
+def require_discovery(state: dict[str, Any]) -> dict[str, Any]:
+    discovery_data = state.get("discovery")
+    if isinstance(discovery_data, dict):
+        return discovery_data
+    return discover()
 
 
 def discover() -> dict[str, Any]:
@@ -115,29 +242,94 @@ def discover() -> dict[str, Any]:
     auth_base = auth_servers[0] if auth_servers else "https://dida365.com"
     auth_url = f"{auth_base.rstrip('/')}/.well-known/oauth-authorization-server"
     auth_status, _, auth_body = json_request(auth_url)
+
     result["authorization_server_url"] = auth_url
     result["authorization_server_status"] = auth_status
     result["authorization_server"] = auth_body
 
     state = load_state()
     state["discovery"] = result
+    state.setdefault("config", {})
+    state["config"]["DIDA365_REDIRECT_URI"] = current_redirect_uri(state)
+    state["config"]["DIDA365_SCOPES"] = current_scope(state)
     state["updated_at"] = int(time.time())
     save_state(state)
     return result
 
 
-def env_or_state(name: str, state: dict[str, Any], default: str = "") -> str:
-    value = os.environ.get(name)
-    if value:
-        return value
-    return str(state.get("config", {}).get(name, default) or default)
+def register_client() -> dict[str, Any]:
+    state = load_state()
+    discovery_data = require_discovery(state)
+    auth_server = discovery_data.get("authorization_server") or {}
+    if not isinstance(auth_server, dict):
+        return {"ok": False, "error": "invalid_authorization_server_metadata"}
 
+    manual_client_id = env_or_state("DIDA365_CLIENT_ID", state)
+    if manual_client_id:
+        result = {
+            "ok": True,
+            "client_id": manual_client_id,
+            "source": "manual",
+            "redirect_uri": current_redirect_uri(state),
+        }
+        state.setdefault("config", {})
+        state["config"]["DIDA365_CLIENT_ID"] = manual_client_id
+        state["config"]["DIDA365_REDIRECT_URI"] = current_redirect_uri(state)
+        save_state(state)
+        return result
 
-def require_discovery(state: dict[str, Any]) -> dict[str, Any]:
-    discovery_data = state.get("discovery")
-    if isinstance(discovery_data, dict):
-        return discovery_data
-    return discover()
+    cached_client = state.get("client_info")
+    redirect_uri = current_redirect_uri(state)
+    if isinstance(cached_client, dict) and cached_client.get("client_id"):
+        redirect_uris = cached_client.get("redirect_uris") or []
+        if not redirect_uris or redirect_uri in redirect_uris:
+            return {
+                "ok": True,
+                "client_id": cached_client.get("client_id"),
+                "source": "cached",
+                "client_info": cached_client,
+            }
+
+    registration_endpoint = auth_server.get("registration_endpoint")
+    if not registration_endpoint:
+        return {
+            "ok": False,
+            "error": "missing_registration_endpoint",
+            "message": "授权服务器元数据未声明 registration_endpoint。",
+        }
+
+    body = {
+        "client_name": "OpenClaw Dida365 Bridge",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+    status, _, response_body = json_request(
+        registration_endpoint,
+        method="POST",
+        json_body=body,
+        timeout=30,
+    )
+    if status not in (200, 201) or not isinstance(response_body, dict):
+        return {
+            "ok": False,
+            "error": "registration_failed",
+            "status": status,
+            "body": response_body,
+        }
+
+    state["client_info"] = response_body
+    state.setdefault("config", {})
+    state["config"]["DIDA365_REDIRECT_URI"] = redirect_uri
+    state["config"]["DIDA365_SCOPES"] = current_scope(state)
+    save_state(state)
+    return {
+        "ok": True,
+        "client_id": response_body.get("client_id"),
+        "source": "dynamic_registration",
+        "client_info": response_body,
+    }
 
 
 def build_auth_url() -> dict[str, Any]:
@@ -145,22 +337,25 @@ def build_auth_url() -> dict[str, Any]:
     discovery_data = require_discovery(state)
     auth_server = discovery_data.get("authorization_server") or {}
     if not isinstance(auth_server, dict):
-        raise SystemExit("无法读取授权服务器元数据，请先运行 discover。")
+        return {"ok": False, "error": "invalid_authorization_server_metadata"}
 
-    client_id = env_or_state("DIDA365_CLIENT_ID", state)
-    redirect_uri = env_or_state("DIDA365_REDIRECT_URI", state)
-    scope = env_or_state("DIDA365_SCOPES", state, DEFAULT_SCOPE)
+    registration_result = register_client()
+    if not registration_result.get("ok"):
+        return registration_result
 
-    if not client_id:
-        raise SystemExit("缺少 DIDA365_CLIENT_ID。")
-    if not redirect_uri:
-        raise SystemExit("缺少 DIDA365_REDIRECT_URI。")
+    state = load_state()
+    client_id = current_client_id(state)
+    redirect_uri = current_redirect_uri(state)
+    scope = current_scope(state)
+    authorization_endpoint = auth_server.get("authorization_endpoint")
+    if not client_id or not authorization_endpoint:
+        return {
+            "ok": False,
+            "error": "missing_client_or_authorize_endpoint",
+        }
 
     verifier, challenge = pkce_pair()
     oauth_state = secrets.token_urlsafe(24)
-    authorization_endpoint = auth_server.get("authorization_endpoint")
-    if not authorization_endpoint:
-        raise SystemExit("授权服务器元数据缺少 authorization_endpoint。")
 
     params = {
         "client_id": client_id,
@@ -173,12 +368,10 @@ def build_auth_url() -> dict[str, Any]:
     }
     auth_url = f"{authorization_endpoint}?{urllib.parse.urlencode(params)}"
 
-    state["config"] = {
-        "DIDA365_CLIENT_ID": client_id,
-        "DIDA365_CLIENT_SECRET": env_or_state("DIDA365_CLIENT_SECRET", state),
-        "DIDA365_REDIRECT_URI": redirect_uri,
-        "DIDA365_SCOPES": scope,
-    }
+    state.setdefault("config", {})
+    state["config"]["DIDA365_CLIENT_ID"] = client_id
+    state["config"]["DIDA365_REDIRECT_URI"] = redirect_uri
+    state["config"]["DIDA365_SCOPES"] = scope
     state["oauth"] = {
         "state": oauth_state,
         "code_verifier": verifier,
@@ -194,16 +387,46 @@ def build_auth_url() -> dict[str, Any]:
         "expires_in": 900,
         "redirect_uri": redirect_uri,
         "scope": scope,
+        "client_id_source": registration_result.get("source"),
     }
 
 
 def parse_callback_url(url: str) -> dict[str, str]:
     parsed = urllib.parse.urlparse(url)
     params = urllib.parse.parse_qs(parsed.query)
-    result = {key: values[0] for key, values in params.items() if values}
-    if parsed.fragment:
-        result["_fragment"] = parsed.fragment
-    return result
+    return {key: values[0] for key, values in params.items() if values}
+
+
+def sync_openclaw_config(state: dict[str, Any]) -> None:
+    config: dict[str, Any] = {}
+    if OPENCLAW_CONFIG_FILE.exists():
+        try:
+            config = json.loads(OPENCLAW_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            config = {}
+
+    config.setdefault("skills", {})
+    config["skills"].setdefault("entries", {})
+
+    tokens = state.get("tokens", {}) if isinstance(state.get("tokens"), dict) else {}
+    client_id = current_client_id(state)
+    expires_at = state.get("token_expires_at")
+
+    config["skills"]["entries"][SKILL_ENTRY_NAME] = {
+        "env": {
+            "DIDA365_ACCESS_TOKEN": tokens.get("access_token", ""),
+            "DIDA365_REFRESH_TOKEN": tokens.get("refresh_token", ""),
+            "DIDA365_CLIENT_ID": client_id,
+            "DIDA365_REDIRECT_URI": current_redirect_uri(state),
+            "DIDA365_TOKEN_EXPIRES_AT": str(expires_at or ""),
+        }
+    }
+
+    OPENCLAW_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    OPENCLAW_CONFIG_FILE.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, Any]:
@@ -211,7 +434,7 @@ def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, An
     discovery_data = require_discovery(state)
     auth_server = discovery_data.get("authorization_server") or {}
     if not isinstance(auth_server, dict):
-        raise SystemExit("授权服务器元数据不可用。")
+        return {"ok": False, "error": "invalid_authorization_server_metadata"}
 
     if callback_url:
         callback_params = parse_callback_url(callback_url)
@@ -230,16 +453,25 @@ def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, An
             }
 
     if not code:
-        raise SystemExit("缺少授权码。请提供 --code 或 --callback-url。")
+        return {
+            "ok": False,
+            "error": "missing_code",
+            "message": "请提供 --code 或 --callback-url。",
+        }
 
     token_endpoint = auth_server.get("token_endpoint")
     if not token_endpoint:
-        raise SystemExit("授权服务器元数据缺少 token_endpoint。")
+        return {"ok": False, "error": "missing_token_endpoint"}
 
-    client_id = env_or_state("DIDA365_CLIENT_ID", state)
-    client_secret = env_or_state("DIDA365_CLIENT_SECRET", state)
-    redirect_uri = env_or_state("DIDA365_REDIRECT_URI", state)
+    client_id = current_client_id(state)
+    redirect_uri = current_redirect_uri(state)
     code_verifier = state.get("oauth", {}).get("code_verifier", "")
+    if not client_id:
+        return {
+            "ok": False,
+            "error": "missing_client_id",
+            "message": "没有找到已注册的 client_id，请先运行 auth-url。",
+        }
 
     form = {
         "grant_type": "authorization_code",
@@ -247,8 +479,6 @@ def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, An
         "client_id": client_id,
         "redirect_uri": redirect_uri,
     }
-    if client_secret:
-        form["client_secret"] = client_secret
     if code_verifier:
         form["code_verifier"] = code_verifier
 
@@ -258,7 +488,6 @@ def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, An
         form_body=form,
         timeout=30,
     )
-
     if status != 200 or not isinstance(body, dict):
         return {
             "ok": False,
@@ -273,6 +502,7 @@ def exchange_code(*, code: str | None, callback_url: str | None) -> dict[str, An
     expires_in = int(body.get("expires_in") or 0)
     state["token_expires_at"] = now + expires_in if expires_in else None
     save_state(state)
+    sync_openclaw_config(state)
 
     return {
         "ok": True,
@@ -295,17 +525,14 @@ def refresh_token() -> dict[str, Any]:
 
     token_endpoint = auth_server.get("token_endpoint")
     if not token_endpoint:
-        raise SystemExit("授权服务器元数据缺少 token_endpoint。")
+        return {"ok": False, "error": "missing_token_endpoint"}
 
-    client_id = env_or_state("DIDA365_CLIENT_ID", state)
-    client_secret = env_or_state("DIDA365_CLIENT_SECRET", state)
+    client_id = current_client_id(state)
     form = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_value,
         "client_id": client_id,
     }
-    if client_secret:
-        form["client_secret"] = client_secret
 
     status, _, body = json_request(
         token_endpoint,
@@ -329,6 +556,7 @@ def refresh_token() -> dict[str, Any]:
     expires_in = int(merged.get("expires_in") or 0)
     state["token_expires_at"] = now + expires_in if expires_in else None
     save_state(state)
+    sync_openclaw_config(state)
     return {
         "ok": True,
         "stage": "refresh",
@@ -346,8 +574,13 @@ def status_report() -> dict[str, Any]:
     return {
         "ok": True,
         "has_discovery": bool(state.get("discovery")),
-        "has_client_id": bool(env_or_state("DIDA365_CLIENT_ID", state)),
-        "has_redirect_uri": bool(env_or_state("DIDA365_REDIRECT_URI", state)),
+        "has_registered_client": bool(current_client_id(state)),
+        "client_id_source": (
+            "manual"
+            if env_or_state("DIDA365_CLIENT_ID", state)
+            else ("dynamic_registration" if state.get("client_info") else "missing")
+        ),
+        "redirect_uri": current_redirect_uri(state),
         "has_access_token": bool(tokens.get("access_token")),
         "has_refresh_token": bool(tokens.get("refresh_token")),
         "token_expires_at": expires_at,
@@ -361,7 +594,9 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("discover")
+    sub.add_parser("register-client")
     sub.add_parser("auth-url")
+    sub.add_parser("auth")
 
     exchange_parser = sub.add_parser("exchange")
     exchange_parser.add_argument("--code")
@@ -374,7 +609,9 @@ def main() -> None:
 
     if args.command == "discover":
         result = discover()
-    elif args.command == "auth-url":
+    elif args.command == "register-client":
+        result = register_client()
+    elif args.command in {"auth-url", "auth"}:
         result = build_auth_url()
     elif args.command == "exchange":
         result = exchange_code(code=args.code, callback_url=args.callback_url)

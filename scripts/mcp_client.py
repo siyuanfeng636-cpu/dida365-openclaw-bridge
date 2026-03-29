@@ -13,16 +13,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
+import warnings
 from pathlib import Path
 from typing import Any
+
+warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL 1.1.1+")
+
+try:
+    import requests
+except Exception:
+    requests = None
 
 MCP_ENDPOINT = "https://mcp.dida365.com"
 AUTH_FILE = Path.home() / ".openclaw" / "dida365-openclaw-bridge-auth.json"
 SESSION_FILE = Path.home() / ".openclaw" / "dida365-openclaw-bridge-session.json"
+OPENCLAW_CONFIG_FILE = Path.home() / ".openclaw" / "openclaw.json"
 ACCEPT = "application/json, text/event-stream"
 PROTOCOL_VERSION = "2025-03-26"
 
@@ -46,7 +55,16 @@ def bearer_token() -> str:
     if direct:
         return direct
     auth_state = load_json(AUTH_FILE)
-    return str(auth_state.get("tokens", {}).get("access_token", "")).strip()
+    cached = str(auth_state.get("tokens", {}).get("access_token", "")).strip()
+    if cached:
+        return cached
+    config = load_json(OPENCLAW_CONFIG_FILE)
+    entries = config.get("skills", {}).get("entries", {})
+    for key in ("dida365-openclaw-bridge", "dida365"):
+        token = str(entries.get(key, {}).get("env", {}).get("DIDA365_ACCESS_TOKEN", "")).strip()
+        if token:
+            return token
+    return ""
 
 
 class MCPClient:
@@ -83,18 +101,56 @@ class MCPClient:
         return headers
 
     def post_json(self, payload: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self.endpoint,
-            data=data,
-            headers=self.headers(),
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return self.handle_response(resp.status, dict(resp.headers.items()), resp.read())
-        except urllib.error.HTTPError as exc:
-            return self.handle_response(exc.code, dict(exc.headers.items()), exc.read())
+            if requests is None:
+                raise RuntimeError("requests unavailable")
+            response = requests.post(
+                self.endpoint,
+                json=payload,
+                headers=self.headers(),
+                timeout=60,
+                stream=True,
+            )
+            return self.handle_response(
+                response.status_code,
+                dict(response.headers),
+                response.content,
+            )
+        except Exception as exc:
+            status, headers, body = self.post_json_with_curl(payload)
+            if status != 0:
+                return status, headers, body
+            return 0, {}, {"error": "request_failed", "message": str(exc)}
+
+    def post_json_with_curl(self, payload: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
+        with tempfile.NamedTemporaryFile() as body_file:
+            cmd = [
+                "curl",
+                "-sS",
+                "-D",
+                "-",
+                "-o",
+                body_file.name,
+                "-X",
+                "POST",
+                "--max-time",
+                "60",
+            ]
+            for key, value in self.headers().items():
+                cmd.extend(["-H", f"{key}: {value}"])
+            cmd.extend(["--data", json.dumps(payload), self.endpoint])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            except Exception as exc:
+                return 0, {}, {"error": "curl_failed", "message": str(exc)}
+
+            header_text = proc.stdout
+            body_text = Path(body_file.name).read_text(encoding="utf-8")
+            status, headers = self.parse_curl_headers(header_text)
+            if proc.returncode != 0 and status == 0:
+                return 0, {}, {"error": "curl_failed", "message": proc.stderr.strip()}
+            content = body_text.encode("utf-8")
+            return self.handle_response(status, headers, content)
 
     def handle_response(
         self, status: int, headers: dict[str, str], body: bytes
@@ -137,6 +193,27 @@ class MCPClient:
         if not events:
             return {"error": "empty_sse", "raw": text}
         return events[-1]
+
+    @staticmethod
+    def parse_curl_headers(header_text: str) -> tuple[int, dict[str, str]]:
+        blocks = [block for block in header_text.split("\r\n\r\n") if block.strip()]
+        status = 0
+        headers_map: dict[str, str] = {}
+        for block in blocks:
+            lines = [line for line in block.splitlines() if line.strip()]
+            if not lines or not lines[0].startswith("HTTP/"):
+                continue
+            try:
+                status = int(lines[0].split()[1])
+            except Exception:
+                status = 0
+            headers_map = {}
+            for line in lines[1:]:
+                if ":" not in line:
+                    continue
+                key, value = line.split(":", 1)
+                headers_map[key.strip()] = value.strip()
+        return status, headers_map
 
     def initialize(self) -> dict[str, Any]:
         status, headers, body = self.post_json(
