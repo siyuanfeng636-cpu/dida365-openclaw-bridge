@@ -1,0 +1,4 @@
+interface:
+  display_name: "滴答 OpenClaw 桥接"
+  short_description: "通过 OpenClaw 脚本桥接滴答 MCP 的 OAuth 与工具调用。"
+  default_prompt: "帮我检查并调用滴答清单 MCP；如果未授权，先给出授权步骤。"
